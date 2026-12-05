@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Птичий дозор</title>
+<style>
+:root{color-scheme:dark;--bg:#0c1420;--card:#152234;--ink:#e8eef6;--mut:#8ea3bb;--acc:#ff9a3c;--ok:#5fd38d;--bad:#ff5d5d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:760px;margin:0 auto;padding:14px}
+header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+h1{font-size:24px;margin:0}h2{font-size:18px;margin:22px 0 8px}
+#status{font-size:14px;padding:4px 10px;border-radius:99px;background:var(--card);color:var(--mut);white-space:nowrap}
+#status.on{color:#06140b;background:var(--ok)}#status.alarm{color:#fff;background:var(--bad)}
+.stage{position:relative;background:#000;border-radius:12px;overflow:hidden;aspect-ratio:4/3;touch-action:none}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:fill}
+.hint{color:var(--mut);font-size:14px;margin:6px 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+button{font:inherit;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid #2c4058;background:var(--card);color:var(--ink)}
+button.main{background:var(--acc);color:#1b0e00;border:0;font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
+.stat{background:var(--card);border-radius:10px;padding:8px 10px}.stat b{display:block;font-size:22px}.stat span{font-size:13px;color:var(--mut)}
+.meter{height:8px;background:#22344a;border-radius:4px;margin-top:10px;overflow:hidden}.meter i{display:block;height:100%;width:0;background:var(--acc);transition:width .2s}
+details{background:var(--card);border-radius:12px;padding:10px 12px;margin-top:14px}
+summary{font-weight:600;cursor:pointer;min-height:32px}
+label{display:block;margin:10px 0 2px;font-size:14px;color:var(--mut)}
+input{font:inherit;font-size:16px;background:#0c1420;color:var(--ink);border:1px solid #2c4058;border-radius:8px;padding:8px;width:100%}
+input[type=checkbox]{width:auto;margin-right:8px}input[type=range]{padding:0}
+.cb{display:flex;align-items:center;color:var(--ink);font-size:15px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.log{display:grid;gap:8px}
+.ev{display:flex;gap:10px;background:var(--card);border-radius:10px;padding:8px;align-items:center}
+.ev img{width:120px;border-radius:6px}.ev small{color:var(--mut)}
+code{background:#0c1420;padding:2px 6px;border-radius:6px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Птичий дозор</h1><span id="status">остановлено</span></header>
+<div class="stage" id="stage"><video id="v" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
+<p class="hint">Проведите пальцем по картинке, чтобы выделить полосу неба. Деревья, дома и провода лучше оставить за рамкой.</p>
+<div class="row">
+<button class="main" id="start">Старт</button>
+<button id="test">Тест уведомления</button>
+<button id="sim">Симуляция стаи</button>
+</div>
+<div class="stats">
+<div class="stat"><b id="sBlobs">0</b><span>точек в кадре</span></div>
+<div class="stat"><b id="sCoh">—</b><span>в одну сторону</span></div>
+<div class="stat"><b id="sAlerts">0</b><span>срабатываний</span></div>
+</div>
+<div class="meter"><i id="meter"></i></div>
+
+<details id="set">
+<summary>Настройки</summary>
+<label for="topic">Канал ntfy (подпишитесь на него в приложении ntfy на основном телефоне)</label>
+<input id="topic" autocomplete="off">
+<div class="two">
+<div><label for="from">Следить с</label><input id="from" type="time" value="15:00"></div>
+<div><label for="to">до</label><input id="to" type="time" value="17:15"></div>
+</div>
+<label class="cb"><input type="checkbox" id="useWin" checked>Уведомлять только в это время</label>
+<label for="minB">Сколько точек считать стаей: <b id="minBv"></b></label>
+<input id="minB" type="range" min="3" max="30" value="6">
+<label for="sens">Чувствительность: <b id="sensv"></b></label>
+<input id="sens" type="range" min="1" max="10" value="6">
+<label class="cb"><input type="checkbox" id="coh" checked>Только если точки летят в одну сторону</label>
+<label class="cb"><input type="checkbox" id="beep">Пищать на этом телефоне</label>
+<label for="cool">Пауза после срабатывания, минут</label>
+<input id="cool" type="number" min="0" max="60" value="3">
+</details>
+
+<h2>Срабатывания</h2>
+<div class="log" id="log"><small style="color:var(--mut)">Пока ничего.</small></div>
+</main>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const v=$('v'),ov=$('ov'),oc=ov.getContext('2d');
+const PW=320,PH=240;
+const pc=document.createElement('canvas');pc.width=PW;pc.height=PH;
+const px=pc.getContext('2d',{willReadFrequently:true});
+const LS={get(k,d){try{const x=localStorage.getItem('bd_'+k);return x==null?d:JSON.parse(x)}catch(e){return d}},set(k,x){try{localStorage.setItem('bd_'+k,JSON.stringify(x))}catch(e){}}};
+
+// ---------- settings ----------
+const fields=['topic','from','to','useWin','minB','sens','coh','beep','cool'];
+if(!LS.get('topic'))LS.set('topic','ptici-'+Math.random().toString(36).slice(2,10));
+for(const f of fields){const el=$(f),s=LS.get(f,null);
+  if(s!=null){if(el.type==='checkbox')el.checked=s;else el.value=s}
+  el.addEventListener('input',()=>{LS.set(f,el.type==='checkbox'?el.checked:el.value);showVals()})}
+function showVals(){$('minBv').textContent=$('minB').value;$('sensv').textContent=$('sens').value}
+showVals();
+let roi=LS.get('roi',{x0:0,y0:0,x1:1,y1:.6});
+
+// ---------- ROI drawing ----------
+let drag=null;
+function rel(e){const r=ov.getBoundingClientRect();return[Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))]}
+ov.addEventListener('pointerdown',e=>{drag=rel(e);ov.setPointerCapture(e.pointerId)});
+ov.addEventListener('pointermove',e=>{if(!drag)return;const p=rel(e);
+  roi={x0:Math.min(drag[0],p[0]),y0:Math.min(drag[1],p[1]),x1:Math.max(drag[0],p[0]),y1:Math.max(drag[1],p[1])};draw([])});
+ov.addEventListener('pointerup',()=>{drag=null;if(roi.x1-roi.x0<.05||roi.y1-roi.y0<.05)roi={x0:0,y0:0,x1:1,y1:.6};LS.set('roi',roi);bg=null;draw([])});
+
+// ---------- state ----------
+let bg=null,timer=null,running=false,stream=null,wake=null,prev=[],hist=[],coolUntil=0,alerts=0,simT=0;
+const g=new Float32Array(PW*PH),mask=new Uint8Array(PW*PH),seen=new Uint8Array(PW*PH);
+
+function inWindow(){if(!$('useWin').checked)return true;
+  const n=new Date(),m=n.getHours()*60+n.getMinutes();
+  const p=s=>{const[a,b]=s.split(':').map(Number);return a*60+b};
+  const f=p($('from').value||'00:00'),t=p($('to').value||'23:59');
+  return f<=t?(m>=f&&m<=t):(m>=f||m<=t)}
+
+function setStatus(t,c){const s=$('status');s.textContent=t;s.className=c||''}
+
+// ---------- detection ----------
+function step(){
+  if(!v.videoWidth)return;
+  px.drawImage(v,0,0,PW,PH);
+  if(simT>0)drawSim();
+  const d=px.getImageData(0,0,PW,PH).data;
+  for(let i=0,j=0;i<g.length;i++,j+=4)g[i]=.3*d[j]+.59*d[j+1]+.11*d[j+2];
+  if(!bg){bg=Float32Array.from(g);prev=[];return}
+  const x0=Math.floor(roi.x0*PW),x1=Math.ceil(roi.x1*PW),y0=Math.floor(roi.y0*PH),y1=Math.ceil(roi.y1*PH);
+  const area=(x1-x0)*(y1-y0);
+  let sum=0;
+  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){const i=y*PW+x;sum+=Math.abs(g[i]-bg[i])}
+  const noise=sum/area,sens=+$('sens').value;
+  const thr=Math.max(26-2*sens,(5.2-.3*sens)*noise);
+  let on=0;
+  mask.fill(0);
+  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){const i=y*PW+x;if(Math.abs(g[i]-bg[i])>thr){mask[i]=1;on++}}
+  // big change (light, camera moved, auto-exposure): relearn
+  if(on>area*.06){bg=Float32Array.from(g);prev=[];hist.push(0);trim();draw([]);return}
+  // connected components
+  seen.fill(0);const blobs=[],maxA=Math.max(30,area*.004),st=[];
+  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){const i=y*PW+x;if(!mask[i]||seen[i])continue;
+    let n=0,sx=0,sy=0,bx0=x,bx1=x,by0=y,by1=y;st.length=0;st.push(i);seen[i]=1;
+    while(st.length){const k=st.pop(),ky=(k/PW)|0,kx=k-ky*PW;n++;sx+=kx;sy+=ky;
+      if(kx<bx0)bx0=kx;if(kx>bx1)bx1=kx;if(ky<by0)by0=ky;if(ky>by1)by1=ky;
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const nx=kx+dx,ny=ky+dy;
+        if(nx<x0||nx>=x1||ny<y0||ny>=y1)continue;const q=ny*PW+nx;if(mask[q]&&!seen[q]){seen[q]=1;st.push(q)}}}
+    if(n<=maxA)blobs.push({x:sx/n,y:sy/n,bx0,bx1,by0,by1})}
+  // background update: fast where calm, slow where something moves
+  for(let i=0;i<g.length;i++)bg[i]+=(g[i]-bg[i])*(mask[i]?.01:.08);
+  // motion coherence: match to previous frame's blobs
+  // the whole flock shifts by about the same vector between frames: find that common shift by voting
+  let coh=null;
+  if(blobs.length>=3&&prev.length>=3&&blobs.length*prev.length<160000){
+    const votes=new Map();let bestK=null,bestN=0;
+    for(const b of blobs)for(const p of prev){const dx=b.x-p.x,dy=b.y-p.y,dd=dx*dx+dy*dy;
+      if(dd<1||dd>35*35)continue;const k=Math.round(dx/2)+','+Math.round(dy/2),n=(votes.get(k)||0)+1;
+      votes.set(k,n);if(n>bestN){bestN=n;bestK=k}}
+    if(bestK){const[kx,ky]=bestK.split(',').map(n=>n*2);let m=0;
+      for(const b of blobs)if(prev.some(p=>Math.abs(b.x-p.x-kx)<3.5&&Math.abs(b.y-p.y-ky)<3.5))m++;
+      coh=m/blobs.length}}
+  prev=blobs;
+  const minB=+$('minB').value;
+  const hit=blobs.length>=minB&&blobs.length<=Math.max(400,minB*20)&&(!$('coh').checked||(coh!=null&&coh>.5));
+  hist.push(hit?1:0);trim();
+  $('sBlobs').textContent=blobs.length;$('sCoh').textContent=coh==null?'—':Math.round(coh*100)+'%';
+  $('meter').style.width=Math.min(100,blobs.length/minB*100)+'%';
+  draw(blobs);
+  const score=hist.reduce((a,b)=>a+b,0),win=inWindow();
+  if(running&&!simT)setStatus(win?'слежу':'вне окна времени',win?'on':'');
+  if(score>=5&&Date.now()>coolUntil&&(win||simT)){coolUntil=Date.now()+(+$('cool').value||0)*60000;alarm(blobs.length)}
+}
+function trim(){while(hist.length>10)hist.shift()}
+
+function draw(blobs){
+  const w=ov.clientWidth,h=ov.clientHeight;
+  if(ov.width!==w||ov.height!==h){ov.width=w;ov.height=h}
+  oc.clearRect(0,0,w,h);
+  oc.fillStyle='rgba(0,0,0,.45)';
+  const rx=roi.x0*w,ry=roi.y0*h,rw=(roi.x1-roi.x0)*w,rh=(roi.y1-roi.y0)*h;
+  oc.fillRect(0,0,w,ry);oc.fillRect(0,ry+rh,w,h-ry-rh);oc.fillRect(0,ry,rx,rh);oc.fillRect(rx+rw,ry,w-rx-rw,rh);
+  oc.strokeStyle='#ff9a3c';oc.lineWidth=2;oc.strokeRect(rx,ry,rw,rh);
+  oc.strokeStyle='#ff5d5d';const sx=w/PW,sy=h/PH;
+  for(const b of blobs)oc.strokeRect(b.bx0*sx-3,b.by0*sy-3,(b.bx1-b.bx0+1)*sx+6,(b.by1-b.by0+1)*sy+6);
+}
+
+// ---------- alarm ----------
+function snapshot(){const c=document.createElement('canvas');const W=Math.min(960,v.videoWidth||PW);
+  c.width=W;c.height=Math.round(W*(v.videoHeight||PH)/(v.videoWidth||PW));
+  const cx=c.getContext('2d');cx.drawImage(simT?pc:v,0,0,c.width,c.height);
+  cx.strokeStyle='#ff9a3c';cx.lineWidth=3;cx.strokeRect(roi.x0*c.width,roi.y0*c.height,(roi.x1-roi.x0)*c.width,(roi.y1-roi.y0)*c.height);
+  return new Promise(r=>c.toBlob(b=>r(b),'image/jpeg',.8))}
+
+async function notify(title,msg,blob){
+  const t=$('topic').value.trim();if(!t)return'нет канала';
+  const base='https://ntfy.sh/'+encodeURIComponent(t)+'?title='+encodeURIComponent(title)+'&tags=bird&priority=high';
+  try{if(blob){const r=await fetch(base+'&filename=birds.jpg&message='+encodeURIComponent(msg),{method:'PUT',body:blob});if(r.ok)return'отправлено'}}catch(e){}
+  try{const r=await fetch(base,{method:'POST',body:msg});return r.ok?'отправлено':'ошибка '+r.status}catch(e){return'нет связи'}
+}
+
+async function alarm(n){
+  alerts++;$('sAlerts').textContent=alerts;
+  setStatus('стая!','alarm');
+  if($('beep').checked)beep();
+  const time=new Date().toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+  const blob=await snapshot();
+  const res=await notify(simT?'Симуляция: птицы':'Птицы летят!','В кадре '+n+' точек, '+time+'. Быстро к окну!',blob);
+  addLog(blob,time,n,res);
+}
+function addLog(blob,time,n,res){
+  const log=$('log');if(!alerts||log.querySelector('small:only-child'))log.innerHTML='';
+  const d=document.createElement('div');d.className='ev';
+  const img=document.createElement('img');img.alt='Снимок';img.src=URL.createObjectURL(blob);
+  const t=document.createElement('div');t.innerHTML='<b></b><br><small></small>';
+  t.querySelector('b').textContent=time+' · '+n+' точек';t.querySelector('small').textContent='Уведомление: '+res;
+  d.append(img,t);log.prepend(d)}
+
+let ac=null;
+function beep(){try{ac=ac||new AudioContext();ac.resume();for(let k=0;k<3;k++){const o=ac.createOscillator(),gn=ac.createGain();
+  o.frequency.value=1200;o.connect(gn);gn.connect(ac.destination);const t=ac.currentTime+k*.35;
+  gn.gain.setValueAtTime(.3,t);gn.gain.setValueAtTime(0,t+.2);o.start(t);o.stop(t+.25)}}catch(e){}}
+
+// ---------- simulation: a V of birds drawn over the live picture ----------
+function drawSim(){
+  simT++;if(simT>60){simT=0;return}
+  const cx=(roi.x0+(roi.x1-roi.x0)*(.1+simT/75))*PW,cy=(roi.y0+(roi.y1-roi.y0)*.5)*PH;
+  px.fillStyle='#111';
+  for(let k=-6;k<=6;k++){if(!k)continue;const a=Math.abs(k);px.fillRect(cx-a*7,cy+(k>0?a:-a)*5,3,2)}
+  px.fillRect(cx,cy,3,2)}
+
+// ---------- start / stop ----------
+async function lock(){try{if('wakeLock'in navigator&&running)wake=await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')lock()});
+
+async function start(){
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:960}}})}
+  catch(e){setStatus('нет доступа к камере','alarm');return}
+  v.srcObject=stream;await v.play().catch(()=>{});
+  running=true;bg=null;hist=[];$('start').textContent='Стоп';
+  // lock exposure/focus if the phone allows, so the sky does not "breathe"
+  try{const tr=stream.getVideoTracks()[0],c=tr.getCapabilities?tr.getCapabilities():{};
+    const adv={};if(c.focusMode&&c.focusMode.includes('infinity'))adv.focusMode='infinity';
+    if(Object.keys(adv).length)await tr.applyConstraints({advanced:[adv]})}catch(e){}
+  if($('beep').checked)beep();
+  lock();timer=setInterval(step,200);
+}
+function stop(){running=false;clearInterval(timer);if(stream)stream.getTracks().forEach(t=>t.stop());
+  try{wake&&wake.release()}catch(e){}setStatus('остановлено');$('start').textContent='Старт'}
+$('start').addEventListener('click',()=>running?stop():start());
+$('test').addEventListener('click',async()=>{const r=await notify('Птичий дозор','Тест: уведомления работают.',null);$('test').textContent='Тест: '+r;setTimeout(()=>$('test').textContent='Тест уведомления',4000)});
+$('sim').addEventListener('click',()=>{if(!running){setStatus('сначала нажмите «Старт»','alarm');return}coolUntil=0;hist=[];simT=1});
+addEventListener('resize',()=>draw([]));
+draw([]);
+}
+</script>
+</body>
+</html>
